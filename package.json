@@ -1,0 +1,13 @@
+{
+  "name": "passion-mini-racing-ws",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Serveur temps reel WebSocket en memoire vive pour Passion Mini Racing (sans MySQL pendant la course)",
+  "type": "module",
+  "scripts": {
+    "start": "node ws-game-server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
