@@ -1,21 +1,78 @@
 import http from "http";
+import crypto from "crypto";
 import { WebSocketServer } from "ws";
 
+// Render fournit PORT. WS_GAME_PORT reste accepté pour les installations locales.
 const PORT = Number(process.env.PORT || process.env.WS_GAME_PORT || 3001);
-const TICK_MS = 40; // 25 Hz en memoire vive (aucune requete MySQL pendant la course)
+const TICK_MS = 100; // 10 Hz : limite le trafic sortant Render
 const ROOM_IDLE_TTL_MS = 180_000;
+const WS_SECRET = String(process.env.PASSION_MINI_WS_SECRET || "");
 
-// Etat en RAM : roomCode -> { hostUserId, courseSeq, activeCourse, raceEndAt, ais, aiSeq, players: Map<userId, PlayerState>, updatedAt }
 const rooms = new Map();
 
-function getOrCreateRoom(roomCode, userId) {
+function sendError(ws, message, code = 1008) {
+  try {
+    if (ws.readyState === 1) ws.send(JSON.stringify({ type: "error", message }));
+    ws.close(code, "Request rejected");
+  } catch (_) {}
+}
+
+function verifyAuthToken(token) {
+  if (WS_SECRET.length < 32 || typeof token !== "string" || token.length > 4096) return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 2) return null;
+    const payload = parts[0];
+    const suppliedSignature = parts[1];
+    const expected = crypto.createHmac("sha256", WS_SECRET).update(payload).digest("hex");
+    const a = Buffer.from(suppliedSignature, "hex");
+    const b = Buffer.from(expected, "hex");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(Buffer.from(normalized, "base64").toString("utf8"));
+    if (!Number.isSafeInteger(Number(claims.uid)) || Number(claims.uid) <= 0) return null;
+    if (!Number.isSafeInteger(Number(claims.host)) || Number(claims.host) <= 0) return null;
+    if (!Number.isSafeInteger(Number(claims.exp)) || Number(claims.exp) <= Math.floor(Date.now() / 1000)) return null;
+    if (Number(claims.exp) > Math.floor(Date.now() / 1000) + 43_200 + 60) return null;
+    if (!/^[a-z0-9_-]{3,64}$/i.test(String(claims.room || ""))) return null;
+
+    let course = null;
+    if (claims.course && typeof claims.course === "object") {
+      const courseSeq = Math.round(finiteNumber(claims.course.courseSeq, 0, 0, 2_000_000_000));
+      if (courseSeq > 0) {
+        course = {
+          mode: String(claims.course.mode || "single").slice(0, 32),
+          target: String(claims.course.target || "dijon").slice(0, 160),
+          raceStartAt: finiteNumber(claims.course.raceStartAt, 0, 0, 10_000_000_000),
+          courseSeq
+        };
+      }
+    }
+    return {
+      userId: Number(claims.uid),
+      roomCode: String(claims.room),
+      hostUserId: Number(claims.host),
+      course
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function finiteNumber(value, fallback, min, max) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function getOrCreateRoom(roomCode, auth) {
   let room = rooms.get(roomCode);
   if (!room) {
     room = {
       roomCode,
-      hostUserId: userId,
-      courseSeq: 0,
-      activeCourse: null,
+      hostUserId: auth.hostUserId,
+      courseSeq: auth.course ? auth.course.courseSeq : 0,
+      activeCourse: auth.course,
       raceEndAt: null,
       ais: null,
       aiSeq: 0,
@@ -43,19 +100,12 @@ function computeOfficialStandings(room) {
     const aFin = a.finishedAt !== null;
     const bFin = b.finishedAt !== null;
     if (aFin !== bFin) return aFin ? -1 : 1;
-    if (aFin && bFin && a.finishedAt !== b.finishedAt) {
-      return a.finishedAt - b.finishedAt;
-    }
-    // Distance continue (tours + abscisse sur le circuit) pour un classement coherent entre tous les ecrans
+    if (aFin && bFin && a.finishedAt !== b.finishedAt) return a.finishedAt - b.finishedAt;
     const aDist = Number.isFinite(a.totalDistance) && a.totalDistance > 0
-      ? a.totalDistance
-      : (a.lap * 100000) + (a.progress * 10000);
+      ? a.totalDistance : (a.lap * 100000) + (a.progress * 10000);
     const bDist = Number.isFinite(b.totalDistance) && b.totalDistance > 0
-      ? b.totalDistance
-      : (b.lap * 100000) + (b.progress * 10000);
-    if (Math.abs(bDist - aDist) > 0.5) {
-      return bDist - aDist;
-    }
+      ? b.totalDistance : (b.lap * 100000) + (b.progress * 10000);
+    if (Math.abs(bDist - aDist) > 0.5) return bDist - aDist;
     return a.userId - b.userId;
   });
 
@@ -73,24 +123,73 @@ function broadcastToRoom(room, payloadObj) {
   const msg = JSON.stringify(payloadObj);
   for (const p of room.players.values()) {
     if (p.ws && p.ws.readyState === 1) {
-      try {
-        p.ws.send(msg);
-      } catch (_) {}
+      try { p.ws.send(msg); } catch (_) {}
     }
   }
 }
 
+function sanitizeAiStates(ais) {
+  if (!Array.isArray(ais)) return null;
+  return ais.slice(0, 12).map((ai) => ({
+    n: String(ai?.n || "IA").slice(0, 80),
+    s: finiteNumber(ai?.s, 0, -1_000_000, 1_000_000),
+    l: finiteNumber(ai?.l, 0, -500, 500),
+    v: finiteNumber(ai?.v, 0, -500, 500),
+    lap: Math.round(finiteNumber(ai?.lap, 1, 1, 100)),
+    p: finiteNumber(ai?.p, 0, 0, 1),
+    fin: Boolean(ai?.fin),
+    finAt: finiteNumber(ai?.finAt, 0, 0, 1_000_000_000_000)
+  }));
+}
+
+function removePlayerConnection(ws, boundRoomCode, boundUserId) {
+  if (!boundRoomCode || !boundUserId) return;
+  const room = rooms.get(boundRoomCode);
+  if (!room) return;
+
+  // Une ancienne socket ne doit jamais supprimer l'état de sa reconnexion.
+  const current = room.players.get(boundUserId);
+  if (!current || current.ws !== ws) return;
+
+  room.players.delete(boundUserId);
+  room.updatedAt = Date.now();
+
+  if (room.players.size === 0) {
+    rooms.delete(boundRoomCode);
+    return;
+  }
+
+  // Le rôle d'hôte est fixé par le lobby PHP. Ne pas l'élire ici :
+  // PHP et WebSocket doivent conserver exactement la même autorité.
+  // Si l'hôte revient, son jeton signé rétablit sa connexion et son rôle.
+  broadcastToRoom(room, {
+    type: "room_players",
+    roomCode: boundRoomCode,
+    hostUserId: room.hostUserId,
+    players: buildPublicPlayersList(room)
+  });
+}
+
 const server = http.createServer((req, res) => {
   if (req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size, uptimeSec: Math.round(process.uptime()) }));
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({
+      ok: true,
+      authenticated: WS_SECRET.length >= 32,
+      rooms: rooms.size,
+      uptimeSec: Math.round(process.uptime())
+    }));
     return;
   }
   res.writeHead(404);
   res.end();
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 65_536,
+  perMessageDeflate: false
+});
 
 wss.on("connection", (ws) => {
   let boundRoomCode = null;
@@ -98,33 +197,59 @@ wss.on("connection", (ws) => {
 
   ws.on("message", (raw) => {
     let data;
-    try {
-      data = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-    if (!data || typeof data !== "object") return;
+    try { data = JSON.parse(raw.toString()); } catch (_) { return; }
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
 
-    const nowSec = Date.now() / 1000;
+    const nowMs = Date.now();
+    const nowSec = nowMs / 1000;
 
-    // 1. Entree ou mise a jour d'un pilote dans le salon en memoire
+    // 1. Connexion authentifiée à une salle.
     if (data.type === "join_room") {
       const roomCode = String(data.roomCode || "").trim();
-      const userId = Number(data.userId || 0);
-      if (!roomCode || !userId) return;
+      const auth = verifyAuthToken(data.authToken);
+      if (!auth) {
+        sendError(ws, "Authentification WebSocket invalide ou expirée.");
+        return;
+      }
+      const authenticatedUserId = auth.userId;
+      if (auth.roomCode !== roomCode) {
+        sendError(ws, "Ce jeton n'est pas valable pour cette salle.");
+        return;
+      }
+      if (!/^[a-z0-9_-]{3,64}$/i.test(roomCode)) {
+        sendError(ws, "Code de salle invalide.");
+        return;
+      }
+      if (boundRoomCode && (boundRoomCode !== roomCode || boundUserId !== authenticatedUserId)) {
+        sendError(ws, "Cette connexion est déjà associée à une autre salle.");
+        return;
+      }
 
       boundRoomCode = roomCode;
-      boundUserId = userId;
-      const room = getOrCreateRoom(roomCode, userId);
-      room.updatedAt = Date.now();
+      boundUserId = authenticatedUserId;
+      const room = getOrCreateRoom(roomCode, auth);
+      if (room.courseSeq === 0 && auth.course && auth.course.courseSeq > 0) {
+        room.courseSeq = auth.course.courseSeq;
+        room.activeCourse = auth.course;
+      }
+      room.updatedAt = nowMs;
 
-      const existing = room.players.get(userId);
-      room.players.set(userId, {
+      const existing = room.players.get(authenticatedUserId);
+      if (existing?.ws && existing.ws !== ws && existing.ws.readyState === 1) {
+        try { existing.ws.close(4001, "Reconnected on another socket"); } catch (_) {}
+      }
+
+      if (!existing && room.players.size >= 9) {
+        sendError(ws, "Cette salle est complète.");
+        return;
+      }
+
+      room.players.set(authenticatedUserId, {
         ws,
-        userId,
-        name: String(data.name || existing?.name || "Pilote"),
+        userId: authenticatedUserId,
+        name: String(data.name || existing?.name || "Pilote").slice(0, 80),
         vehicle: data.vehicle || existing?.vehicle || null,
-        joinedAt: existing?.joinedAt || Date.now(),
+        joinedAt: existing?.joinedAt || nowMs,
         seq: existing?.seq || 0,
         x: existing?.x ?? null,
         y: existing?.y ?? null,
@@ -136,13 +261,10 @@ wss.on("connection", (ws) => {
         lap: existing?.lap ?? 1,
         progress: existing?.progress ?? 0,
         totalDistance: existing?.totalDistance ?? 0,
-        finishedAt: existing?.finishedAt ?? null
+        finishedAt: existing?.finishedAt ?? null,
+        updatedAtMs: existing?.updatedAtMs || nowMs,
+        sampleTimeMs: existing?.sampleTimeMs || nowMs
       });
-
-      if (!room.hostUserId || !room.players.has(room.hostUserId)) {
-        const firstPlayer = [...room.players.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0];
-        if (firstPlayer) room.hostUserId = firstPlayer.userId;
-      }
 
       broadcastToRoom(room, {
         type: "room_players",
@@ -164,123 +286,115 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    // 2. L'hote lance un circuit ou une manche suivante : reset de l'etat de course en RAM
+    // Aucun message métier n'est accepté avant join_room ni depuis une socket remplacée.
+    if (!boundRoomCode || !boundUserId) return;
+    const room = rooms.get(boundRoomCode);
+    if (!room) return;
+    const boundPlayer = room.players.get(boundUserId);
+    if (!boundPlayer || boundPlayer.ws !== ws) return;
+
+    // 2. Seul l'hôte connecté peut lancer une nouvelle manche.
     if (data.type === "course_selected") {
-      const roomCode = String(data.room_code || boundRoomCode || "");
-      const room = rooms.get(roomCode);
-      if (!room || !data.selectedCourse) return;
+      if (boundUserId !== room.hostUserId) {
+        sendError(ws, "Seul l’organisateur peut choisir le circuit.");
+        return;
+      }
+      const requestedRoom = String(data.room_code || boundRoomCode);
+      if (requestedRoom !== boundRoomCode || !data.selectedCourse || typeof data.selectedCourse !== "object") return;
 
       const sc = data.selectedCourse;
-      const newSeq = Number(sc.courseSeq || (room.courseSeq + 1));
+      const newSeq = Math.round(finiteNumber(sc.courseSeq, room.courseSeq + 1, 1, 2_000_000_000));
+      if (newSeq <= room.courseSeq) return;
+
       room.courseSeq = newSeq;
       room.activeCourse = {
-        mode: String(sc.mode || "single"),
-        target: String(sc.target || "dijon"),
-        raceStartAt: sc.raceStartAt ? Number(sc.raceStartAt) : (nowSec + 4.2),
+        mode: String(sc.mode || "single").slice(0, 32),
+        target: String(sc.target || "dijon").slice(0, 160),
+        raceStartAt: finiteNumber(sc.raceStartAt, nowSec + 4.2, nowSec, nowSec + 60),
         courseSeq: newSeq
       };
       room.raceEndAt = null;
       room.ais = null;
       room.aiSeq = 0;
-      room.updatedAt = Date.now();
+      room.updatedAt = nowMs;
 
       for (const p of room.players.values()) {
         p.seq = 0;
-        p.x = null;
-        p.y = null;
-        p.vx = 0;
-        p.vy = 0;
-        p.angle = 0;
-        p.av = 0;
-        p.speed = 0;
-        p.lap = 1;
-        p.progress = 0;
-        p.totalDistance = 0;
+        p.x = null; p.y = null;
+        p.vx = 0; p.vy = 0;
+        p.angle = 0; p.av = 0; p.speed = 0;
+        p.lap = 1; p.progress = 0; p.totalDistance = 0;
         p.finishedAt = null;
+        p.updatedAtMs = nowMs;
+        p.sampleTimeMs = nowMs;
       }
 
       broadcastToRoom(room, {
         type: "course_selected",
-        roomCode,
+        roomCode: boundRoomCode,
         hostUserId: room.hostUserId,
         selectedCourse: room.activeCourse
       });
       return;
     }
 
-    // 3. Telemetrie temps reel pendant la course (100% en memoire vive)
+    // 3. Télémétrie : seules les données du joueur authentifié et de la manche active sont admises.
     if (data.type === "telemetry") {
-      const roomCode = String(data.room_code || boundRoomCode || "");
-      const room = rooms.get(roomCode);
-      if (!room || !boundUserId) return;
+      const requestedRoom = String(data.room_code || boundRoomCode);
+      if (requestedRoom !== boundRoomCode) return;
 
-      const p = room.players.get(boundUserId);
-      if (!p) return;
+      const clientSeq = Math.round(finiteNumber(data.seq, -1, 0, 2_000_000_000));
+      const clientCourseSeq = Math.round(finiteNumber(data.course_seq, -1, 0, 2_000_000_000));
+      if (clientCourseSeq !== room.courseSeq || clientSeq <= boundPlayer.seq) return;
 
-      const clientSeq = Number(data.seq || 0);
-      const clientCourseSeq = Number(data.course_seq || 0);
+      const x = finiteNumber(data.x, NaN, -5000, 5000);
+      const y = finiteNumber(data.y, NaN, -5000, 5000);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
 
-      if (clientCourseSeq > room.courseSeq) {
-        room.courseSeq = clientCourseSeq;
-      }
-      if (clientCourseSeq !== room.courseSeq) return;
-      if (clientSeq < p.seq) return;
+      room.updatedAt = nowMs;
+      boundPlayer.seq = clientSeq;
+      boundPlayer.x = x;
+      boundPlayer.y = y;
+      boundPlayer.vx = finiteNumber(data.vx, 0, -1000, 1000);
+      boundPlayer.vy = finiteNumber(data.vy, 0, -1000, 1000);
+      boundPlayer.angle = finiteNumber(data.angle, 0, -100, 100);
+      boundPlayer.av = finiteNumber(data.av, 0, -100, 100);
+      boundPlayer.speed = finiteNumber(data.speed, 0, -500, 500);
+      boundPlayer.lap = Math.round(finiteNumber(data.lap, 1, 1, 100));
+      boundPlayer.progress = finiteNumber(data.progress, 0, 0, 1);
+      boundPlayer.totalDistance = finiteNumber(
+        data.total_distance,
+        ((boundPlayer.lap - 1) * 100000) + (boundPlayer.progress * 10000),
+        0,
+        100_000_000
+      );
+      boundPlayer.updatedAtMs = nowMs;
+      const clientSampleTime = finiteNumber(data.client_time, nowMs, nowMs - 1500, nowMs);
+      boundPlayer.sampleTimeMs = Math.max(boundPlayer.sampleTimeMs + 1, clientSampleTime);
 
-      room.updatedAt = Date.now();
-      p.seq = clientSeq;
-      p.x = Number(data.x ?? p.x ?? 0);
-      p.y = Number(data.y ?? p.y ?? 0);
-      p.vx = Number(data.vx ?? 0);
-      p.vy = Number(data.vy ?? 0);
-      p.angle = Number(data.angle ?? 0);
-      p.av = Number(data.av ?? 0);
-      p.speed = Number(data.speed ?? 0);
-      p.lap = Math.max(1, Number(data.lap ?? 1));
-      p.progress = Number(data.progress ?? 0);
-      p.totalDistance = Number(data.total_distance ?? ((p.lap - 1) * 100000 + p.progress * 10000));
-
-      if (data.finished && p.finishedAt === null) {
-        p.finishedAt = nowSec;
+      if (data.finished && boundPlayer.finishedAt === null) {
+        boundPlayer.finishedAt = nowSec;
       }
 
       if (boundUserId === room.hostUserId && Array.isArray(data.ais)) {
-        room.ais = data.ais;
+        room.ais = sanitizeAiStates(data.ais);
         room.aiSeq = clientSeq;
       }
 
-      const shouldTriggerEnd = Boolean(data.finished) || (Boolean(data.any_finished) && boundUserId === room.hostUserId);
+      const shouldTriggerEnd = Boolean(data.finished) ||
+        (Boolean(data.any_finished) && boundUserId === room.hostUserId);
       if (shouldTriggerEnd && room.raceEndAt === null) {
         room.raceEndAt = nowSec + 30.0;
       }
-    }
-  });
-
-  ws.on("close", () => {
-    if (!boundRoomCode || !boundUserId) return;
-    const room = rooms.get(boundRoomCode);
-    if (!room) return;
-
-    room.players.delete(boundUserId);
-    if (room.players.size === 0) {
-      rooms.delete(boundRoomCode);
       return;
     }
-
-    if (room.hostUserId === boundUserId) {
-      const nextHost = [...room.players.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0];
-      if (nextHost) room.hostUserId = nextHost.userId;
-    }
-
-    broadcastToRoom(room, {
-      type: "room_players",
-      roomCode: boundRoomCode,
-      hostUserId: room.hostUserId,
-      players: buildPublicPlayersList(room)
-    });
   });
+
+  ws.on("close", () => removePlayerConnection(ws, boundRoomCode, boundUserId));
+  ws.on("error", () => removePlayerConnection(ws, boundRoomCode, boundUserId));
 });
 
-// Diffusion cadencee a 25 Hz (40 ms) a tous les joueurs de chaque salle active
+// Le serveur diffuse un état commun à 25 Hz. Il ne simule pas encore la physique.
 setInterval(() => {
   const nowMs = Date.now();
   const nowSec = nowMs / 1000;
@@ -292,7 +406,7 @@ setInterval(() => {
     }
 
     const standings = computeOfficialStandings(room);
-    const raceEnded = (room.raceEndAt !== null && nowSec >= room.raceEndAt);
+    const raceEnded = room.raceEndAt !== null && nowSec >= room.raceEndAt;
 
     for (const receiver of room.players.values()) {
       if (!receiver.ws || receiver.ws.readyState !== 1) continue;
@@ -314,7 +428,9 @@ setInterval(() => {
           speed: other.speed,
           lap: other.lap,
           progress: other.progress,
-          finishedAt: other.finishedAt
+          finishedAt: other.finishedAt,
+          updatedAt: other.updatedAtMs,
+          sampleTimeMs: other.sampleTimeMs
         });
       }
 
@@ -340,5 +456,5 @@ setInterval(() => {
 }, TICK_MS);
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[Passion Mini Racing WS] Serveur temps reel actif sur http://127.0.0.1:${PORT}`);
+  console.log(`[Passion Mini Racing WS] Serveur temps réel actif sur le port ${PORT}`);
 });
